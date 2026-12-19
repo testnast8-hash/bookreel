@@ -308,21 +308,25 @@ async function findLocalizedIsbnsViaGoogleBooks(
 function scoreCandidate(
   candidate: GoodreadsCandidate,
   expectedTitle: string,
-  expectedAuthor: string
+  expectedAuthors: string[]
 ): number {
   const tScore = titleSimilarity(expectedTitle, candidate.title);
-  const aScore = expectedAuthor
-    ? titleSimilarity(expectedAuthor, candidate.author)
-    : 0.5;
+  const validAuthors = expectedAuthors.filter((a) => a && a.trim().length > 0);
+  const aScore =
+    validAuthors.length > 0
+      ? Math.max(...validAuthors.map((a) => titleSimilarity(a, candidate.author)))
+      : 0.5;
   const popularityBoost =
     candidate.ratingsCount && candidate.ratingsCount > 50 ? 0.05 : 0;
-  return tScore * 0.72 + aScore * 0.23 + popularityBoost;
+  // If title is a near-exact match, don't let Cyrillic/Latin author script mismatch sink the score
+  const effectiveAuthorScore = tScore >= 0.85 ? Math.max(aScore, 0.5) : aScore;
+  return tScore * 0.72 + effectiveAuthorScore * 0.23 + popularityBoost;
 }
 
 function pickBestCandidate(
   candidates: GoodreadsCandidate[],
   expectedTitle: string,
-  expectedAuthor: string,
+  expectedAuthors: string[],
   minScore = 0.42
 ): GoodreadsCandidate | null {
   if (candidates.length === 0) return null;
@@ -330,7 +334,7 @@ function pickBestCandidate(
   let bestScore = -1;
 
   for (const cand of candidates) {
-    const s = scoreCandidate(cand, expectedTitle, expectedAuthor);
+    const s = scoreCandidate(cand, expectedTitle, expectedAuthors);
     if (s > bestScore) {
       bestScore = s;
       best = cand;
@@ -358,17 +362,26 @@ export async function findGoodreadsForBook(
   // Helper to find the English edition
   const searchEnglishEdition = async (): Promise<GoodreadsCandidate | null> => {
     const engTitle = book.englishTitle || book.titleInVideoLanguage;
+    const engAuthors = [book.author, book.authorInVideoLanguage].filter(Boolean);
     const engQuery = [engTitle, book.author].filter(Boolean).join(' ').trim();
     if (!engQuery) return null;
 
     const autoResults = await searchGoodreadsAutoComplete(engQuery);
     const nonCyrillicAuto = autoResults.filter((c) => !CYRILLIC_RE.test(c.title));
-    const bestAuto = pickBestCandidate(nonCyrillicAuto, engTitle, book.author, 0.4);
+    const bestAuto = pickBestCandidate(nonCyrillicAuto, engTitle, engAuthors, 0.4);
     if (bestAuto) return bestAuto;
+
+    // Title-only autocomplete fallback (handles author transliteration/missing author)
+    if (engTitle && engTitle !== engQuery) {
+      const titleOnlyAuto = await searchGoodreadsAutoComplete(engTitle);
+      const nonCyrillicTitleAuto = titleOnlyAuto.filter((c) => !CYRILLIC_RE.test(c.title));
+      const bestTitleAuto = pickBestCandidate(nonCyrillicTitleAuto, engTitle, engAuthors, 0.48);
+      if (bestTitleAuto) return bestTitleAuto;
+    }
 
     const htmlResults = await searchGoodreadsHtml(engQuery);
     const nonCyrillicHtml = htmlResults.filter((c) => !CYRILLIC_RE.test(c.title));
-    return pickBestCandidate(nonCyrillicHtml, engTitle, book.author, 0.38);
+    return pickBestCandidate(nonCyrillicHtml, engTitle, engAuthors, 0.38);
   };
 
   // Case 1: Video is already in English
@@ -404,15 +417,20 @@ export async function findGoodreadsForBook(
   // Case 2: Non-English video (e.g., Ukrainian 'uk') -> search localized edition first!
   const localTitle = book.titleInVideoLanguage || book.englishTitle;
   const localAuthor = book.authorInVideoLanguage || book.author;
+  const allAuthors = [localAuthor, book.author].filter(Boolean);
 
-  // Run localized Goodreads queries + Google Books localized ISBN lookup + English fallback in parallel
+  // Run localized Goodreads queries (both title+author AND title-only!) + Google Books ISBN + English fallback in parallel
   const [
-    localAuto1,
+    localAutoWithAuthor,
+    localAutoTitleOnly,
     localHtml1,
     googleBooksLocal,
     englishEdition,
   ] = await Promise.all([
-    searchGoodreadsAutoComplete(`${localTitle} ${localAuthor}`.trim()),
+    localAuthor
+      ? searchGoodreadsAutoComplete(`${localTitle} ${localAuthor}`.trim())
+      : Promise.resolve([]),
+    localTitle ? searchGoodreadsAutoComplete(localTitle) : Promise.resolve([]),
     searchGoodreadsHtml(`${localTitle} ${localAuthor}`.trim()),
     findLocalizedIsbnsViaGoogleBooks(localTitle, localAuthor, lang),
     searchEnglishEdition(),
@@ -438,14 +456,14 @@ export async function findGoodreadsForBook(
     }
   }
 
-  // Strategy B: Goodreads autocomplete + HTML search results filtered for target language
-  for (const cand of [...localAuto1, ...localHtml1]) {
+  // Strategy B: Goodreads autocomplete (title+author and title-only) + HTML search filtered for target language
+  for (const cand of [...localAutoWithAuthor, ...localAutoTitleOnly, ...localHtml1]) {
     if (matchesTargetLanguage(cand.title, lang, localTitle)) {
       localizedCandidates.push(cand);
     }
   }
 
-  // Strategy C: Try title-only HTML search if title+author returned nothing in target language
+  // Strategy C: Try title-only HTML search if still nothing in target language
   if (localizedCandidates.length === 0 && localTitle) {
     const titleOnlyHtml = await searchGoodreadsHtml(localTitle);
     for (const cand of titleOnlyHtml) {
@@ -458,7 +476,7 @@ export async function findGoodreadsForBook(
   const bestLocal = pickBestCandidate(
     localizedCandidates,
     localTitle,
-    localAuthor,
+    allAuthors,
     0.42
   );
 
