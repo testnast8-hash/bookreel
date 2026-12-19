@@ -20,14 +20,15 @@ const BROWSER_UA =
 let cachedYtDlpAvailable: boolean | null = null;
 
 export async function isYtDlpAvailable(): Promise<boolean> {
-  if (cachedYtDlpAvailable !== null) return cachedYtDlpAvailable;
+  if (cachedYtDlpAvailable === true) return true;
   try {
-    await execFileAsync(config.ytdlpPath, ['--version'], { timeout: 5000 });
+    await execFileAsync(config.ytdlpPath, ['--version'], { timeout: 20_000 });
     cachedYtDlpAvailable = true;
+    return true;
   } catch {
-    cachedYtDlpAvailable = false;
+    // Do not permanently cache false: on free-tier cold starts yt-dlp can briefly time out
+    return false;
   }
-  return cachedYtDlpAvailable;
 }
 
 function guessMimeType(filePath: string): string {
