@@ -1,0 +1,47 @@
+{
+  "expo": {
+    "name": "BookReel",
+    "slug": "bookreel",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "scheme": "bookreel",
+    "userInterfaceStyle": "light",
+    "splash": {
+      "backgroundColor": "#FAF6F0"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.bookreel.app"
+    },
+    "android": {
+      "package": "com.bookreel.app",
+      "adaptiveIcon": {
+        "backgroundColor": "#FAF6F0"
+      }
+    },
+    "web": {
+      "bundler": "metro",
+      "output": "single",
+      "name": "BookReel — Книги з відео на Goodreads",
+      "shortName": "BookReel",
+      "themeColor": "#FAF6F0",
+      "backgroundColor": "#FAF6F0"
+    },
+    "plugins": [
+      "expo-router",
+      [
+        "expo-share-intent",
+        {
+          "iosActivationRules": {
+            "NSExtensionActivationSupportsWebURLWithMaxCount": 1,
+            "NSExtensionActivationSupportsText": true
+          },
+          "androidIntentFilters": ["text/*"]
+        }
+      ]
+    ],
+    "experiments": {
+      "typedRoutes": true
+    }
+  }
+}

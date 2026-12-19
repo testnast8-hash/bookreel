@@ -1,0 +1,209 @@
+import { promises as fs } from 'node:fs';
+import { GoogleGenAI, Type } from '@google/genai';
+import { config } from '../config.js';
+import type { ExtractedVideoInfo, GeminiAnalysisResult } from '../types.js';
+
+const SYSTEM_INSTRUCTION = `Ти — експертний книжковий асистент для додатку BookReel.
+Твоє завдання — проаналізувати коротке відео (TikTok, YouTube Shorts або Instagram Reels) разом з його описом, субтитрами та візуальними кадрами (обкладинками книг і текстом на екрані), і точно визначити:
+1. Основну мову відео (ISO 639-1 код: "uk" для української, "en" для англійської, "pl" для польської, "de" для німецької тощо).
+2. Усі книги, про які йдеться у відео (названі голосом, показані на обкладинках, згадані в тексті на екрані або в описі/хештегах).
+
+Критично важливі правила:
+- Уважно розрізняй українську ("uk") та інші слов'янські мови. Якщо відео українською мовою, поле titleInVideoLanguage та authorInVideoLanguage ОБОВ'ЯЗКОВО мають бути офіційною українською назвою/перекладом книги та ім'ям автора українською (НІКОЛИ не використовуй російські назви для українського відео!).
+- Завжди вказуй правильну оригінальну англійську назву книги в полі englishTitle (наприклад, для "Четверте крило" -> "Fourth Wing", для "Двір шипів і троянд" -> "A Court of Thorns and Roses").
+- Якщо книга написана українським автором і не має англійського видання (наприклад, "Колонія" Макса Кідрука або "Я бачу, вас цікавить пітьма" Ілларіона Павлюка), постав isOriginallyInVideoLanguage = true, а в englishTitle вкажи англійську назву якщо вона існує, або оригінальну українську назву.
+- В полі author завжди вказуй канонічне ім'я автора (латиницею для іноземних авторів, наприклад "Rebecca Yarros", або українською/латиницею для українських авторів).
+- Не вигадуй книги, яких немає у відео. Якщо у відео взагалі не згадуються жодні книги, поверни порожній масив books: [].
+- Прибирай дублікати, якщо одну книгу згадали і показали кілька разів.
+- Поле summary та contextNote пиши українською мовою, коротко і по суті.`;
+
+const RESPONSE_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    detectedLanguage: {
+      type: Type.STRING,
+      description: 'ISO 639-1 language code of the video (e.g. uk, en, pl, de, es, fr).',
+    },
+    detectedLanguageName: {
+      type: Type.STRING,
+      description: 'Language name in Ukrainian (e.g. Українська, Англійська, Польська).',
+    },
+    summary: {
+      type: Type.STRING,
+      description: 'Short 1-2 sentence Ukrainian summary of the video book recommendations.',
+    },
+    books: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          titleInVideoLanguage: {
+            type: Type.STRING,
+            description: 'Book title in the language of the video (e.g. Ukrainian official title if video is in Ukrainian).',
+          },
+          englishTitle: {
+            type: Type.STRING,
+            description: 'Canonical English title of the book (for Goodreads lookup fallback).',
+          },
+          author: {
+            type: Type.STRING,
+            description: 'Canonical author name (Latin script for international authors).',
+          },
+          authorInVideoLanguage: {
+            type: Type.STRING,
+            description: 'Author name in the language of the video.',
+          },
+          isOriginallyInVideoLanguage: {
+            type: Type.BOOLEAN,
+            description: 'True if the book was originally written in the video language.',
+          },
+          contextNote: {
+            type: Type.STRING,
+            description: 'Brief Ukrainian note on what the video says about this book.',
+          },
+          confidence: {
+            type: Type.STRING,
+            enum: ['high', 'medium', 'low'],
+            description: 'Confidence level of the identification.',
+          },
+        },
+        required: [
+          'titleInVideoLanguage',
+          'englishTitle',
+          'author',
+          'authorInVideoLanguage',
+          'contextNote',
+          'confidence',
+        ],
+      },
+    },
+  },
+  required: ['detectedLanguage', 'detectedLanguageName', 'summary', 'books'],
+};
+
+async function waitForFileActive(
+  ai: GoogleGenAI,
+  fileName: string,
+  timeoutMs = 60_000
+): Promise<void> {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    const file = await ai.files.get({ name: fileName });
+    if (file.state === 'ACTIVE') return;
+    if (file.state === 'FAILED') {
+      throw new Error('Gemini не зміг обробити завантажене відео.');
+    }
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  throw new Error('Перевищено час очікування обробки відео в Gemini.');
+}
+
+function buildMetadataPrompt(video: ExtractedVideoInfo, extraText?: string): string {
+  const parts: string[] = [
+    `Платформа: ${video.platform}`,
+    `Автор відео: ${video.uploader || 'невідомо'}`,
+    `Заголовок відео: ${video.title || 'немає'}`,
+  ];
+
+  if (video.description) {
+    parts.push(`Опис та хештеги:\n${video.description.slice(0, 4000)}`);
+  }
+  if (video.transcriptText) {
+    parts.push(`Субтитри / транскрипт:\n${video.transcriptText.slice(0, 8000)}`);
+  }
+  if (extraText) {
+    parts.push(`Додатковий текст від користувача:\n${extraText.slice(0, 4000)}`);
+  }
+
+  parts.push(
+    video.mediaFilePath
+      ? 'Уважно переглянь прикріплений медіафайл (слухай мовлення, читай текст на екрані та обкладинки книг у кадрі) разом з метаданими вище та визнач усі книги й мову відео.'
+      : 'Проаналізуй наведені метадані, опис та субтитри відео й визнач усі згадані книги та мову відео.'
+  );
+
+  return parts.join('\n\n');
+}
+
+export async function analyzeVideoWithGemini(
+  video: ExtractedVideoInfo,
+  options: { apiKey?: string; extraText?: string } = {}
+): Promise<GeminiAnalysisResult> {
+  const apiKey = (options.apiKey || config.geminiApiKey || '').trim();
+  if (!apiKey) {
+    throw new Error(
+      'Відсутній GEMINI_API_KEY. Отримайте безкоштовний ключ у Google AI Studio (aistudio.google.com/apikey) і додайте його в налаштуваннях додатку або змінних сервера.'
+    );
+  }
+
+  const ai = new GoogleGenAI({ apiKey });
+  const promptText = buildMetadataPrompt(video, options.extraText);
+  let uploadedFileName: string | undefined;
+
+  try {
+    const contents: Array<Record<string, unknown> | string> = [];
+
+    if (video.mediaFilePath && video.mediaMimeType) {
+      const stat = await fs.stat(video.mediaFilePath);
+
+      // Use inlineData for small audio/video (< 8MB) for lowest latency, Files API for larger videos
+      if (stat.size <= 8 * 1024 * 1024) {
+        const buffer = await fs.readFile(video.mediaFilePath);
+        contents.push({
+          inlineData: {
+            mimeType: video.mediaMimeType,
+            data: buffer.toString('base64'),
+          },
+        });
+      } else {
+        const uploaded = await ai.files.upload({
+          file: video.mediaFilePath,
+          config: { mimeType: video.mediaMimeType },
+        });
+        if (uploaded.name && uploaded.uri) {
+          uploadedFileName = uploaded.name;
+          await waitForFileActive(ai, uploaded.name);
+          contents.push({
+            fileData: {
+              fileUri: uploaded.uri,
+              mimeType: uploaded.mimeType || video.mediaMimeType,
+            },
+          });
+        }
+      }
+    }
+
+    contents.push(promptText);
+
+    const response = await ai.models.generateContent({
+      model: config.geminiModel,
+      contents,
+      config: {
+        systemInstruction: SYSTEM_INSTRUCTION,
+        responseMimeType: 'application/json',
+        responseSchema: RESPONSE_SCHEMA,
+        temperature: 0.2,
+      },
+    });
+
+    const rawText = response.text?.trim();
+    if (!rawText) {
+      throw new Error('Gemini повернув порожню відповідь.');
+    }
+
+    const parsed = JSON.parse(rawText) as GeminiAnalysisResult;
+    return {
+      detectedLanguage: (parsed.detectedLanguage || 'en').toLowerCase().slice(0, 5),
+      detectedLanguageName: parsed.detectedLanguageName || 'Невідома',
+      summary: parsed.summary || '',
+      books: Array.isArray(parsed.books) ? parsed.books : [],
+    };
+  } finally {
+    if (uploadedFileName) {
+      try {
+        await ai.files.delete({ name: uploadedFileName });
+      } catch {
+        // ignore file cleanup errors on Gemini side
+      }
+    }
+  }
+}
