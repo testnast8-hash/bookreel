@@ -124,6 +124,89 @@ function buildMetadataPrompt(video: ExtractedVideoInfo, extraText?: string): str
   return parts.join('\n\n');
 }
 
+function isRetryableGeminiError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return (
+    msg.includes('503') ||
+    msg.includes('UNAVAILABLE') ||
+    msg.includes('high demand') ||
+    msg.includes('overloaded') ||
+    msg.includes('429') ||
+    msg.includes('RESOURCE_EXHAUSTED')
+  );
+}
+
+function isModelNotFoundError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return msg.includes('404') || msg.includes('NOT_FOUND') || msg.includes('no longer available');
+}
+
+function formatGeminiError(err: unknown): Error {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (isRetryableGeminiError(err)) {
+    return new Error(
+      'Сервери Google Gemini зараз тимчасово перевантажені (503). Спробуйте ще раз через 10–15 секунд.'
+    );
+  }
+  if (msg.includes('API_KEY_INVALID') || msg.includes('401') || msg.includes('403')) {
+    return new Error(
+      'Недійсний Gemini API ключ. Перевірте GEMINI_API_KEY у налаштуваннях Render або додатку.'
+    );
+  }
+  return err instanceof Error ? err : new Error(msg);
+}
+
+async function generateWithFallback(
+  ai: GoogleGenAI,
+  contents: Array<Record<string, unknown> | string>
+) {
+  const candidateModels = Array.from(
+    new Set([
+      config.geminiModel,
+      'gemini-3.5-flash-lite',
+      'gemini-2.5-flash-lite',
+      'gemini-3.5-flash',
+    ])
+  ).filter(Boolean);
+
+  let lastError: unknown;
+
+  for (const model of candidateModels) {
+    // Up to 2 attempts per model with short backoff on 503 high-demand spikes
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        return await ai.models.generateContent({
+          model,
+          contents,
+          config: {
+            systemInstruction: SYSTEM_INSTRUCTION,
+            responseMimeType: 'application/json',
+            responseSchema: RESPONSE_SCHEMA,
+            temperature: 0.2,
+          },
+        });
+      } catch (err) {
+        lastError = err;
+        if (isModelNotFoundError(err)) {
+          // Skip immediately to next model in fallback chain
+          break;
+        }
+        if (isRetryableGeminiError(err) && attempt === 0) {
+          await new Promise((r) => setTimeout(r, 2500));
+          continue;
+        }
+        if (isRetryableGeminiError(err)) {
+          // Try next fallback model
+          break;
+        }
+        throw formatGeminiError(err);
+      }
+    }
+  }
+
+  throw formatGeminiError(lastError);
+}
+
 export async function analyzeVideoWithGemini(
   video: ExtractedVideoInfo,
   options: { apiKey?: string; extraText?: string } = {}
@@ -174,16 +257,7 @@ export async function analyzeVideoWithGemini(
 
     contents.push(promptText);
 
-    const response = await ai.models.generateContent({
-      model: config.geminiModel,
-      contents,
-      config: {
-        systemInstruction: SYSTEM_INSTRUCTION,
-        responseMimeType: 'application/json',
-        responseSchema: RESPONSE_SCHEMA,
-        temperature: 0.2,
-      },
-    });
+    const response = await generateWithFallback(ai, contents);
 
     const rawText = response.text?.trim();
     if (!rawText) {
