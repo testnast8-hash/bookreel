@@ -71,6 +71,7 @@ apiRouter.post('/api/analyze', async (req, res) => {
 
     if (
       !videoInfo.mediaFilePath &&
+      !videoInfo.imageUrls?.length &&
       !videoInfo.description &&
       !videoInfo.transcriptText &&
       videoInfo.title === 'Відео без назви' &&

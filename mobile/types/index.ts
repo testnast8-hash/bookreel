@@ -34,7 +34,7 @@ export interface VideoSummary {
   uploader: string;
   thumbnailUrl?: string;
   durationSeconds?: number;
-  extractionMode: 'video' | 'audio' | 'metadata_only';
+  extractionMode: 'video' | 'audio' | 'photos' | 'metadata_only';
 }
 
 export interface AnalyzeResponse {

@@ -14,7 +14,8 @@ export interface ExtractedVideoInfo {
   transcriptText?: string;
   mediaFilePath?: string;
   mediaMimeType?: string;
-  extractionMode: 'video' | 'audio' | 'metadata_only';
+  imageUrls?: string[];
+  extractionMode: 'video' | 'audio' | 'photos' | 'metadata_only';
   warnings: string[];
   cleanup: () => Promise<void>;
 }
@@ -61,7 +62,7 @@ export interface VideoSummary {
   uploader: string;
   thumbnailUrl?: string;
   durationSeconds?: number;
-  extractionMode: 'video' | 'audio' | 'metadata_only';
+  extractionMode: 'video' | 'audio' | 'photos' | 'metadata_only';
 }
 
 export interface AnalyzeResponse {

@@ -432,6 +432,38 @@ async function extractOpenGraphFallback(
   };
 }
 
+async function extractTikTokViaTikWm(
+  normalizedUrl: string
+): Promise<Partial<ExtractedVideoInfo> | null> {
+  const data = await fetchJsonWithTimeout<{
+    code?: number;
+    data?: {
+      title?: string;
+      cover?: string;
+      duration?: number;
+      author?: { unique_id?: string; nickname?: string };
+      images?: string[];
+    };
+  }>(`https://www.tikwm.com/api/?url=${encodeURIComponent(normalizedUrl)}`, 12_000);
+
+  if (!data || data.code !== 0 || !data.data) return null;
+
+  const item = data.data;
+  const images = Array.isArray(item.images)
+    ? item.images.filter((u): u is string => typeof u === 'string' && u.startsWith('http')).slice(0, 12)
+    : [];
+
+  return {
+    title: item.title || '',
+    description: item.title || '',
+    uploader: item.author?.unique_id || item.author?.nickname || '',
+    thumbnailUrl: item.cover || images[0],
+    durationSeconds: typeof item.duration === 'number' ? item.duration : undefined,
+    imageUrls: images.length > 0 ? images : undefined,
+    extractionMode: images.length > 0 ? 'photos' : 'metadata_only',
+  };
+}
+
 export async function extractVideoInfo(rawInput: string): Promise<ExtractedVideoInfo> {
   const warnings: string[] = [];
   const normalizedUrl = await resolveRedirectUrl(rawInput);
@@ -447,15 +479,50 @@ export async function extractVideoInfo(rawInput: string): Promise<ExtractedVideo
   };
 
   let extracted: Partial<ExtractedVideoInfo> | null = null;
+  const isTikTokPhoto =
+    platform === 'tiktok' && /\/photo\/\d+/i.test(normalizedUrl);
 
-  try {
-    extracted = await tryYtDlpExtraction(normalizedUrl, platform, tmpDir, warnings);
-  } catch {
-    extracted = null;
+  // TikTok photo carousels (/photo/...) are image slideshows unsupported by yt-dlp
+  if (isTikTokPhoto) {
+    extracted = await extractTikTokViaTikWm(normalizedUrl);
+  }
+
+  if (!extracted) {
+    try {
+      extracted = await tryYtDlpExtraction(normalizedUrl, platform, tmpDir, warnings);
+    } catch {
+      extracted = null;
+    }
+  }
+
+  // If yt-dlp failed on a TikTok link (e.g., short link redirected to photo mode), try TikWM
+  if (platform === 'tiktok' && (!extracted || (!extracted.mediaFilePath && !extracted.imageUrls))) {
+    const tikwm = await extractTikTokViaTikWm(normalizedUrl);
+    if (tikwm && (tikwm.imageUrls?.length || tikwm.title)) {
+      if (tikwm.imageUrls?.length) {
+        // Clear yt-dlp warnings when photo carousel extraction succeeds cleanly
+        warnings.length = 0;
+      }
+      extracted = {
+        ...extracted,
+        ...tikwm,
+        title: tikwm.title || extracted?.title || '',
+        description: tikwm.description || extracted?.description || '',
+        uploader: tikwm.uploader || extracted?.uploader || '',
+        thumbnailUrl: tikwm.thumbnailUrl || extracted?.thumbnailUrl,
+        imageUrls: tikwm.imageUrls || extracted?.imageUrls,
+        extractionMode: tikwm.imageUrls?.length
+          ? 'photos'
+          : extracted?.extractionMode || 'metadata_only',
+      };
+    }
   }
 
   // Fill in any gaps using oEmbed / OpenGraph fallback
-  if (!extracted || (!extracted.title && !extracted.description && !extracted.mediaFilePath)) {
+  if (
+    !extracted ||
+    (!extracted.title && !extracted.description && !extracted.mediaFilePath && !extracted.imageUrls?.length)
+  ) {
     const fallback = await extractOpenGraphFallback(normalizedUrl, platform);
     extracted = {
       ...fallback,
@@ -465,6 +532,7 @@ export async function extractVideoInfo(rawInput: string): Promise<ExtractedVideo
       uploader: extracted?.uploader || fallback.uploader || '',
       thumbnailUrl: extracted?.thumbnailUrl || fallback.thumbnailUrl,
       transcriptText: extracted?.transcriptText || fallback.transcriptText,
+      imageUrls: extracted?.imageUrls,
       extractionMode: extracted?.extractionMode || 'metadata_only',
     };
   }
@@ -481,6 +549,7 @@ export async function extractVideoInfo(rawInput: string): Promise<ExtractedVideo
     transcriptText: extracted.transcriptText,
     mediaFilePath: extracted.mediaFilePath,
     mediaMimeType: extracted.mediaMimeType,
+    imageUrls: extracted.imageUrls,
     extractionMode: extracted.extractionMode || 'metadata_only',
     warnings,
     cleanup,

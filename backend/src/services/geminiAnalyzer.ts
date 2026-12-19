@@ -116,9 +116,11 @@ function buildMetadataPrompt(video: ExtractedVideoInfo, extraText?: string): str
   }
 
   parts.push(
-    video.mediaFilePath
-      ? 'Уважно переглянь прикріплений медіафайл (слухай мовлення, читай текст на екрані та обкладинки книг у кадрі) разом з метаданими вище та визнач усі книги й мову відео.'
-      : 'Проаналізуй наведені метадані, опис та субтитри відео й визнач усі згадані книги та мову відео.'
+    video.imageUrls?.length
+      ? `Уважно переглянь усі прикріплені слайди фото-каруселі (${video.imageUrls.length} зображень): прочитай усі назви книг на обкладинках, текст на слайдах, опис та хештеги, й визнач мову публікації та всі книги.`
+      : video.mediaFilePath
+        ? 'Уважно переглянь прикріплений медіафайл (слухай мовлення, читай текст на екрані та обкладинки книг у кадрі) разом з метаданими вище та визнач усі книги й мову відео.'
+        : 'Проаналізуй наведені метадані, опис та субтитри відео й визнач усі згадані книги та мову відео.'
   );
 
   return parts.join('\n\n');
@@ -207,6 +209,38 @@ async function generateWithFallback(
   throw formatGeminiError(lastError);
 }
 
+async function fetchImageAsInlineData(
+  imageUrl: string
+): Promise<{ inlineData: { mimeType: string; data: string } } | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  try {
+    const res = await fetch(imageUrl, {
+      signal: controller.signal,
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      },
+    });
+    if (!res.ok) return null;
+    const contentType = res.headers.get('content-type')?.split(';')[0]?.trim() || 'image/jpeg';
+    const arrayBuf = await res.arrayBuffer();
+    if (arrayBuf.byteLength === 0 || arrayBuf.byteLength > 5 * 1024 * 1024) {
+      return null;
+    }
+    return {
+      inlineData: {
+        mimeType: contentType.startsWith('image/') ? contentType : 'image/jpeg',
+        data: Buffer.from(arrayBuf).toString('base64'),
+      },
+    };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export async function analyzeVideoWithGemini(
   video: ExtractedVideoInfo,
   options: { apiKey?: string; extraText?: string } = {}
@@ -225,7 +259,16 @@ export async function analyzeVideoWithGemini(
   try {
     const contents: Array<Record<string, unknown> | string> = [];
 
-    if (video.mediaFilePath && video.mediaMimeType) {
+    if (video.imageUrls && video.imageUrls.length > 0) {
+      const fetchedImages = await Promise.all(
+        video.imageUrls.slice(0, 12).map((u) => fetchImageAsInlineData(u))
+      );
+      for (const imgPart of fetchedImages) {
+        if (imgPart) {
+          contents.push(imgPart);
+        }
+      }
+    } else if (video.mediaFilePath && video.mediaMimeType) {
       const stat = await fs.stat(video.mediaFilePath);
 
       // Use inlineData for small audio/video (< 8MB) for lowest latency, Files API for larger videos
