@@ -1,5 +1,4 @@
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { Platform } from 'react-native';
 import type {
   AnalyzedBook,
   AnalyzeResponse,
@@ -15,10 +14,7 @@ const KEYS = {
 };
 
 const DEFAULT_API_URL =
-  process.env.EXPO_PUBLIC_API_URL ||
-  (Platform.OS === 'android'
-    ? 'http://10.0.2.2:3001'
-    : 'http://localhost:3001');
+  process.env.EXPO_PUBLIC_API_URL || 'https://bookreel-api.onrender.com';
 
 export const DEFAULT_SETTINGS: AppSettings = {
   apiBaseUrl: DEFAULT_API_URL,
