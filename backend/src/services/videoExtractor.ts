@@ -225,6 +225,58 @@ async function tryYtDlpExtraction(
     return undefined;
   };
 
+  /**
+   * Shrinks large videos (> 4MB) with ffmpeg to 1fps 360p + 48k audio (~1-2MB)
+   * so Gemini upload never drops with `fetch failed` on free-tier servers while
+   * still preserving clear book covers and spoken speech.
+   */
+  const compactMediaIfLarge = async (filePath: string): Promise<string> => {
+    try {
+      const stat = await fs.stat(filePath);
+      if (stat.size <= 4 * 1024 * 1024) return filePath;
+      const mime = guessMimeType(filePath);
+      if (!mime.startsWith('video/')) return filePath;
+
+      const compactPath = path.join(tmpDir, 'compact.mp4');
+      await execFileAsync(
+        'ffmpeg',
+        [
+          '-y',
+          '-i',
+          filePath,
+          '-vf',
+          'scale=-2:360',
+          '-r',
+          '1',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'ultrafast',
+          '-crf',
+          '32',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '48k',
+          '-ac',
+          '1',
+          '-movflags',
+          '+faststart',
+          compactPath,
+        ],
+        { timeout: 30_000, maxBuffer: 5 * 1024 * 1024 }
+      );
+
+      const compactStat = await fs.stat(compactPath);
+      if (compactStat.size > 0 && compactStat.size < stat.size) {
+        return compactPath;
+      }
+    } catch {
+      // ffmpeg unavailable or failed — keep original file
+    }
+    return filePath;
+  };
+
   // Try compact video download first (great for reading book covers shown in video!)
   try {
     const formatSelector =
@@ -252,8 +304,9 @@ async function tryYtDlpExtraction(
 
     const file = await findDownloadedFile();
     if (file) {
-      mediaFilePath = file;
-      mediaMimeType = guessMimeType(file);
+      const optimized = await compactMediaIfLarge(file);
+      mediaFilePath = optimized;
+      mediaMimeType = guessMimeType(optimized);
       extractionMode = mediaMimeType.startsWith('audio/') ? 'audio' : 'video';
     }
   } catch {

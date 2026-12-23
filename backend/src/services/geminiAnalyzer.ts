@@ -134,7 +134,11 @@ function isRetryableGeminiError(err: unknown): boolean {
     msg.includes('high demand') ||
     msg.includes('overloaded') ||
     msg.includes('429') ||
-    msg.includes('RESOURCE_EXHAUSTED')
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('fetch failed') ||
+    msg.includes('ECONNRESET') ||
+    msg.includes('ETIMEDOUT') ||
+    msg.includes('socket')
   );
 }
 
@@ -145,6 +149,11 @@ function isModelNotFoundError(err: unknown): boolean {
 
 function formatGeminiError(err: unknown): Error {
   const msg = err instanceof Error ? err.message : String(err);
+  if (msg.includes('fetch failed') || msg.includes('ECONNRESET') || msg.includes('ETIMEDOUT')) {
+    return new Error(
+      'Тимчасовий обрив з’єднання з Google Gemini (можливо, відео завелике). Спробуйте ще раз за кілька секунд.'
+    );
+  }
   if (isRetryableGeminiError(err)) {
     return new Error(
       'Сервери Google Gemini зараз тимчасово перевантажені (503). Спробуйте ще раз через 10–15 секунд.'
@@ -271,8 +280,8 @@ export async function analyzeVideoWithGemini(
     } else if (video.mediaFilePath && video.mediaMimeType) {
       const stat = await fs.stat(video.mediaFilePath);
 
-      // Use inlineData for small audio/video (< 8MB) for lowest latency, Files API for larger videos
-      if (stat.size <= 8 * 1024 * 1024) {
+      // Use inlineData for compact audio/video (<= 6MB), Files API for larger videos
+      if (stat.size <= 6 * 1024 * 1024) {
         const buffer = await fs.readFile(video.mediaFilePath);
         contents.push({
           inlineData: {
@@ -281,19 +290,26 @@ export async function analyzeVideoWithGemini(
           },
         });
       } else {
-        const uploaded = await ai.files.upload({
-          file: video.mediaFilePath,
-          config: { mimeType: video.mediaMimeType },
-        });
-        if (uploaded.name && uploaded.uri) {
-          uploadedFileName = uploaded.name;
-          await waitForFileActive(ai, uploaded.name);
-          contents.push({
-            fileData: {
-              fileUri: uploaded.uri,
-              mimeType: uploaded.mimeType || video.mediaMimeType,
-            },
+        try {
+          const uploaded = await ai.files.upload({
+            file: video.mediaFilePath,
+            config: { mimeType: video.mediaMimeType },
           });
+          if (uploaded.name && uploaded.uri) {
+            uploadedFileName = uploaded.name;
+            await waitForFileActive(ai, uploaded.name);
+            contents.push({
+              fileData: {
+                fileUri: uploaded.uri,
+                mimeType: uploaded.mimeType || video.mediaMimeType,
+              },
+            });
+          }
+        } catch {
+          // If Files API upload drops (fetch failed), fall back to metadata/transcript analysis
+          video.warnings.push(
+            'Відео було завелике для прямого завантаження в ШІ — проаналізовано опис та субтитри.'
+          );
         }
       }
     }
