@@ -2,20 +2,29 @@ import { useEffect, useRef } from 'react';
 import { Platform } from 'react-native';
 import Constants from 'expo-constants';
 import * as Linking from 'expo-linking';
+import { useShareIntent } from 'expo-share-intent';
 import { extractSupportedUrl } from './api';
 
 /**
  * Listens for incoming video URLs from:
- * 1. Deep links: bookreel://analyze?url=https://... (ideal for iOS Shortcuts & Android links)
- * 2. Web query parameter: https://your-app/?url=https://...
- * 3. Native OS Share Sheet via expo-share-intent (when running in a native APK / dev build)
+ * 1. Native Android/iOS Share Sheet via expo-share-intent (when installed as APK / native build)
+ * 2. Deep links: bookreel://analyze?url=https://... (ideal for iOS Shortcuts & Android links)
+ * 3. Web query parameter: https://your-app/?url=https://...
  *
- * Safely no-ops native share intent inside Expo Go so the app never crashes.
+ * Automatically disables native share intent in Expo Go & Web so it never crashes.
  */
 export function useIncomingSharedUrl(onUrlReceived: (url: string) => void) {
   const callbackRef = useRef(onUrlReceived);
   callbackRef.current = onUrlReceived;
   const lastHandledRef = useRef<string>('');
+
+  const isNativeShareAvailable =
+    Platform.OS !== 'web' && Constants.appOwnership !== 'expo';
+
+  const { hasShareIntent, shareIntent, resetShareIntent } = useShareIntent({
+    disabled: !isNativeShareAvailable,
+    resetOnBackground: true,
+  });
 
   const dispatchIfNew = (candidate: string | null | undefined) => {
     if (!candidate) return;
@@ -26,7 +35,17 @@ export function useIncomingSharedUrl(onUrlReceived: (url: string) => void) {
     callbackRef.current(extracted);
   };
 
-  // 1. Handle Expo Linking deep links (bookreel://analyze?url=...) and Web ?url=...
+  // 1. Native OS Share Sheet (Samsung / Android APK)
+  useEffect(() => {
+    if (!hasShareIntent) return;
+    const sharedText = shareIntent?.webUrl || shareIntent?.text;
+    if (sharedText) {
+      dispatchIfNew(sharedText);
+    }
+    resetShareIntent();
+  }, [hasShareIntent, shareIntent, resetShareIntent]);
+
+  // 2. Deep links (bookreel://analyze?url=...) and Web ?url=...
   useEffect(() => {
     const parseDeepLink = (rawUrl: string | null) => {
       if (!rawUrl) return;
@@ -62,47 +81,6 @@ export function useIncomingSharedUrl(onUrlReceived: (url: string) => void) {
 
     return () => {
       sub.remove();
-    };
-  }, []);
-
-  // 2. Native Share Sheet support (Android APK / custom iOS build)
-  useEffect(() => {
-    const isExpoGo = Constants.appOwnership === 'expo';
-    if (Platform.OS === 'web' || isExpoGo) {
-      return;
-    }
-
-    let cleanup: (() => void) | undefined;
-    try {
-      // Dynamic require keeps Expo Go & Web completely crash-free
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const ShareIntentModule = require('expo-share-intent');
-      const getShareIntent = ShareIntentModule?.getShareIntent;
-      const addChangeListener = ShareIntentModule?.addChangeListener;
-
-      if (typeof getShareIntent === 'function') {
-        const current = getShareIntent();
-        const sharedText = current?.webUrl || current?.text;
-        if (sharedText) {
-          dispatchIfNew(sharedText);
-        }
-      }
-
-      if (typeof addChangeListener === 'function') {
-        const sub = addChangeListener((event: { value?: { webUrl?: string; text?: string } }) => {
-          const sharedText = event?.value?.webUrl || event?.value?.text;
-          if (sharedText) {
-            dispatchIfNew(sharedText);
-          }
-        });
-        cleanup = () => sub?.remove?.();
-      }
-    } catch {
-      // Native share module not linked in this build — deep link & clipboard still work
-    }
-
-    return () => {
-      cleanup?.();
     };
   }, []);
 }

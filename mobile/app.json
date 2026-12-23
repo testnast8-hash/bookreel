@@ -4,6 +4,7 @@
     "slug": "bookreel",
     "version": "1.0.0",
     "orientation": "portrait",
+    "icon": "./assets/icon.png",
     "scheme": "bookreel",
     "userInterfaceStyle": "light",
     "splash": {
@@ -16,6 +17,7 @@
     "android": {
       "package": "com.bookreel.app",
       "adaptiveIcon": {
+        "foregroundImage": "./assets/icon.png",
         "backgroundColor": "#FAF6F0"
       }
     },
