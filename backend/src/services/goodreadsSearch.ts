@@ -42,7 +42,12 @@ export function titleSimilarity(expected: string, candidate: string): number {
   const normB = normalizeText(candidate);
   if (!normA || !normB) return 0;
   if (normA === normB) return 1;
-  if (normB.startsWith(normA) || normA.startsWith(normB)) return 0.9;
+  if (
+    (normB.startsWith(normA) && normB.length <= normA.length * 1.45) ||
+    (normA.startsWith(normB) && normA.length <= normB.length * 1.45)
+  ) {
+    return 0.9;
+  }
 
   const tokensA = new Set(tokenize(expected));
   const tokensB = new Set(tokenize(candidate));
@@ -305,6 +310,9 @@ async function findLocalizedIsbnsViaGoogleBooks(
   }
 }
 
+const DERIVATIVE_TITLE_RE =
+  /^(summary(\s+of)?|study\s+guide|workbook(\s+for)?|analysis(\s+of)?|review\s+of|trivia\s+on|quicklet|instaread|blinkist)\b|(books?\s+collection|collection\s+set|box(ed)?\s+set|\d+\s+books?\s+set)/i;
+
 function scoreCandidate(
   candidate: GoodreadsCandidate,
   expectedTitle: string,
@@ -316,11 +324,24 @@ function scoreCandidate(
     validAuthors.length > 0
       ? Math.max(...validAuthors.map((a) => titleSimilarity(a, candidate.author)))
       : 0.5;
+
+  // Smooth logarithmic popularity boost so real editions (100k+ ratings) beat 50-rating knockoffs
   const popularityBoost =
-    candidate.ratingsCount && candidate.ratingsCount > 50 ? 0.05 : 0;
+    candidate.ratingsCount && candidate.ratingsCount > 0
+      ? Math.min(0.16, Math.log10(candidate.ratingsCount + 1) * 0.025)
+      : 0;
+
+  // Strongly penalize "Summary of ..." / "Workbook for ..." knockoffs unless explicitly requested
+  const isDerivative =
+    DERIVATIVE_TITLE_RE.test(candidate.title.trim()) &&
+    !DERIVATIVE_TITLE_RE.test(expectedTitle.trim());
+  const derivativePenalty = isDerivative ? -0.45 : 0;
+
   // If title is a near-exact match, don't let Cyrillic/Latin author script mismatch sink the score
-  const effectiveAuthorScore = tScore >= 0.85 ? Math.max(aScore, 0.5) : aScore;
-  return tScore * 0.72 + effectiveAuthorScore * 0.23 + popularityBoost;
+  const effectiveAuthorScore =
+    tScore >= 0.85 && !isDerivative ? Math.max(aScore, 0.5) : aScore;
+
+  return tScore * 0.68 + effectiveAuthorScore * 0.24 + popularityBoost + derivativePenalty;
 }
 
 function pickBestCandidate(
@@ -366,18 +387,18 @@ export async function findGoodreadsForBook(
     const engQuery = [engTitle, book.author].filter(Boolean).join(' ').trim();
     if (!engQuery) return null;
 
-    const autoResults = await searchGoodreadsAutoComplete(engQuery);
-    const nonCyrillicAuto = autoResults.filter((c) => !CYRILLIC_RE.test(c.title));
+    const [withAuthorAuto, titleOnlyAuto] = await Promise.all([
+      searchGoodreadsAutoComplete(engQuery),
+      engTitle && engTitle !== engQuery
+        ? searchGoodreadsAutoComplete(engTitle)
+        : Promise.resolve([]),
+    ]);
+
+    const nonCyrillicAuto = [...withAuthorAuto, ...titleOnlyAuto].filter(
+      (c) => !CYRILLIC_RE.test(c.title)
+    );
     const bestAuto = pickBestCandidate(nonCyrillicAuto, engTitle, engAuthors, 0.4);
     if (bestAuto) return bestAuto;
-
-    // Title-only autocomplete fallback (handles author transliteration/missing author)
-    if (engTitle && engTitle !== engQuery) {
-      const titleOnlyAuto = await searchGoodreadsAutoComplete(engTitle);
-      const nonCyrillicTitleAuto = titleOnlyAuto.filter((c) => !CYRILLIC_RE.test(c.title));
-      const bestTitleAuto = pickBestCandidate(nonCyrillicTitleAuto, engTitle, engAuthors, 0.48);
-      if (bestTitleAuto) return bestTitleAuto;
-    }
 
     const htmlResults = await searchGoodreadsHtml(engQuery);
     const nonCyrillicHtml = htmlResults.filter((c) => !CYRILLIC_RE.test(c.title));

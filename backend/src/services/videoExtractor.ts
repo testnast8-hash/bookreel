@@ -209,6 +209,7 @@ async function tryYtDlpExtraction(
   const outputTemplate = path.join(tmpDir, 'media.%(ext)s');
   let mediaFilePath: string | undefined;
   let mediaMimeType: string | undefined;
+  let frameFilePaths: string[] | undefined;
   let extractionMode: 'video' | 'audio' | 'metadata_only' = 'metadata_only';
 
   const findDownloadedFile = async (): Promise<string | undefined> => {
@@ -226,55 +227,83 @@ async function tryYtDlpExtraction(
   };
 
   /**
-   * Shrinks large videos (> 4MB) with ffmpeg to 1fps 360p + 48k audio (~1-2MB)
-   * so Gemini upload never drops with `fetch failed` on free-tier servers while
-   * still preserving clear book covers and spoken speech.
+   * For videos > 4MB, avoids slow libx264 re-encoding on low-CPU cloud servers by:
+   * 1. Extracting compact 32kbps mono MP3 audio (~1s, ~600KB for 3 min -> 100% of spoken speech!)
+   * 2. Sampling up to 8 keyframe JPEGs (~1-2s, ~350KB total -> catches book covers & text overlays!)
    */
-  const compactMediaIfLarge = async (filePath: string): Promise<string> => {
+  const optimizeLargeVideo = async (
+    filePath: string
+  ): Promise<{ mediaPath: string; frames?: string[] }> => {
     try {
       const stat = await fs.stat(filePath);
-      if (stat.size <= 4 * 1024 * 1024) return filePath;
+      if (stat.size <= 4 * 1024 * 1024) return { mediaPath: filePath };
       const mime = guessMimeType(filePath);
-      if (!mime.startsWith('video/')) return filePath;
+      if (!mime.startsWith('video/')) return { mediaPath: filePath };
 
-      const compactPath = path.join(tmpDir, 'compact.mp4');
+      const audioPath = path.join(tmpDir, 'audio.mp3');
       await execFileAsync(
         'ffmpeg',
         [
           '-y',
           '-i',
           filePath,
-          '-vf',
-          'scale=-2:360',
-          '-r',
-          '1',
-          '-c:v',
-          'libx264',
-          '-preset',
-          'ultrafast',
-          '-crf',
-          '32',
+          '-vn',
           '-c:a',
-          'aac',
+          'libmp3lame',
           '-b:a',
-          '48k',
+          '32k',
           '-ac',
           '1',
-          '-movflags',
-          '+faststart',
-          compactPath,
+          '-ar',
+          '16000',
+          audioPath,
         ],
-        { timeout: 30_000, maxBuffer: 5 * 1024 * 1024 }
+        { timeout: 25_000, maxBuffer: 5 * 1024 * 1024 }
       );
 
-      const compactStat = await fs.stat(compactPath);
-      if (compactStat.size > 0 && compactStat.size < stat.size) {
-        return compactPath;
+      const audioStat = await fs.stat(audioPath);
+      if (audioStat.size === 0) {
+        return { mediaPath: filePath };
       }
+
+      // Also extract up to 8 evenly spaced keyframes for reading book covers on screen
+      const frames: string[] = [];
+      try {
+        const dur = durationSeconds && durationSeconds > 8 ? durationSeconds : 60;
+        const interval = Math.max(2, Math.floor(dur / 8));
+        await execFileAsync(
+          'ffmpeg',
+          [
+            '-y',
+            '-i',
+            filePath,
+            '-vf',
+            `fps=1/${interval},scale=480:-2`,
+            '-frames:v',
+            '8',
+            '-q:v',
+            '7',
+            path.join(tmpDir, 'frame_%02d.jpg'),
+          ],
+          { timeout: 20_000, maxBuffer: 5 * 1024 * 1024 }
+        );
+        const dirFiles = (await fs.readdir(tmpDir))
+          .filter((f) => f.startsWith('frame_') && f.endsWith('.jpg'))
+          .sort();
+        for (const f of dirFiles.slice(0, 8)) {
+          frames.push(path.join(tmpDir, f));
+        }
+      } catch {
+        // Keyframes are optional bonus — audio alone already captures all spoken titles
+      }
+
+      return {
+        mediaPath: audioPath,
+        frames: frames.length > 0 ? frames : undefined,
+      };
     } catch {
-      // ffmpeg unavailable or failed — keep original file
+      return { mediaPath: filePath };
     }
-    return filePath;
   };
 
   // Try compact video download first (great for reading book covers shown in video!)
@@ -304,10 +333,16 @@ async function tryYtDlpExtraction(
 
     const file = await findDownloadedFile();
     if (file) {
-      const optimized = await compactMediaIfLarge(file);
-      mediaFilePath = optimized;
-      mediaMimeType = guessMimeType(optimized);
-      extractionMode = mediaMimeType.startsWith('audio/') ? 'audio' : 'video';
+      const optimized = await optimizeLargeVideo(file);
+      mediaFilePath = optimized.mediaPath;
+      mediaMimeType = guessMimeType(optimized.mediaPath);
+      frameFilePaths = optimized.frames;
+      extractionMode =
+        optimized.frames && optimized.frames.length > 0
+          ? 'video'
+          : mediaMimeType.startsWith('audio/')
+            ? 'audio'
+            : 'video';
     }
   } catch {
     // Try audio-only fallback if compact video failed or exceeded size limit
@@ -356,6 +391,7 @@ async function tryYtDlpExtraction(
     transcriptText,
     mediaFilePath,
     mediaMimeType,
+    frameFilePaths,
     extractionMode,
   };
 }
@@ -603,6 +639,7 @@ export async function extractVideoInfo(rawInput: string): Promise<ExtractedVideo
     mediaFilePath: extracted.mediaFilePath,
     mediaMimeType: extracted.mediaMimeType,
     imageUrls: extracted.imageUrls,
+    frameFilePaths: extracted.frameFilePaths,
     extractionMode: extracted.extractionMode || 'metadata_only',
     warnings,
     cleanup,

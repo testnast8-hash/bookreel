@@ -312,6 +312,25 @@ export async function analyzeVideoWithGemini(
           );
         }
       }
+
+      // Attach sampled keyframes alongside audio so Gemini also sees book covers & on-screen text
+      if (video.frameFilePaths && video.frameFilePaths.length > 0) {
+        for (const framePath of video.frameFilePaths.slice(0, 8)) {
+          try {
+            const frameBuf = await fs.readFile(framePath);
+            if (frameBuf.byteLength > 0 && frameBuf.byteLength <= 1024 * 1024) {
+              contents.push({
+                inlineData: {
+                  mimeType: 'image/jpeg',
+                  data: frameBuf.toString('base64'),
+                },
+              });
+            }
+          } catch {
+            // ignore unreadable frame
+          }
+        }
+      }
     }
 
     contents.push(promptText);

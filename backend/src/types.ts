@@ -15,6 +15,7 @@ export interface ExtractedVideoInfo {
   mediaFilePath?: string;
   mediaMimeType?: string;
   imageUrls?: string[];
+  frameFilePaths?: string[];
   extractionMode: 'video' | 'audio' | 'photos' | 'metadata_only';
   warnings: string[];
   cleanup: () => Promise<void>;
